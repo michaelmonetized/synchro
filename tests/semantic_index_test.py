@@ -10,7 +10,10 @@ import sys
 import tempfile
 import unittest
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError:
+    np = None
 
 
 def load_worker(path: str):
@@ -75,6 +78,7 @@ class SemanticIndexTest(unittest.TestCase):
             self.assertEqual(status["coveragePercent"], 50.0)
             self.assertEqual(status["catalogSequenceLag"], 2)
 
+    @unittest.skipUnless(np is not None, "optional numpy runtime is unavailable")
     def test_exact_ranking_is_scoped_to_current_folder(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "semantic.sqlite"
@@ -112,6 +116,7 @@ class SemanticIndexTest(unittest.TestCase):
                              ["/scope/blue.jpg", "/scope/purple.jpg"])
             self.assertAlmostEqual(ranked[0][0], 1.0, places=6)
 
+    @unittest.skipUnless(np is not None, "optional numpy runtime is unavailable")
     def test_search_selection_rejects_weak_and_collapses_near_duplicates(self):
         primary = np.zeros(512, dtype=np.float32)
         primary[0] = 1.0
@@ -204,7 +209,8 @@ class SemanticIndexTest(unittest.TestCase):
             self.assertEqual([row[2] for row in rows], ["/hot/new.png"])
 
     @unittest.skipUnless(
-        importlib.util.find_spec("PIL"), "optional Pillow runtime is unavailable"
+        np is not None and importlib.util.find_spec("PIL") is not None,
+        "optional numpy/Pillow runtime is unavailable",
     )
     def test_preprocess_reuses_decode_for_compact_visual_fact_sample(self):
         from PIL import Image

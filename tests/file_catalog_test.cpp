@@ -26,6 +26,10 @@
 
 namespace {
 
+bool hasDuckDb() {
+  return !QStandardPaths::findExecutable(QStringLiteral("duckdb")).isEmpty();
+}
+
 int catalogRows() {
   sqlite3 *db = nullptr;
   if (sqlite3_open_v2(QFile::encodeName(FileCatalog::dbPath()).constData(), &db,
@@ -174,11 +178,21 @@ void FileCatalogTest::operationalSearchApiIsAsyncFilteredAndVersioned() {
                QStringLiteral("path")),
            root.filePath(QStringLiteral("nested/alpha-inside.pdf")));
 
+  const qulonglong canceled =
+      api.startSearch(QStringLiteral("alpha"), options);
+  QVERIFY(api.cancel(canceled));
+  QCOMPARE(api.result(canceled).value(QStringLiteral("state")).toString(),
+           QStringLiteral("canceled"));
+
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed; skipped SQL query assertion");
+
+  ready.clear();
   const qulonglong queryRequest = api.startQuery(
       QStringLiteral("select name, path from tree order by name"),
       {{QStringLiteral("cwd"), root.path()}, {QStringLiteral("limit"), 2}});
   QVERIFY(queryRequest > 0);
-  QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 2, 5000);
+  QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
   const QVariantMap queryResult = api.result(queryRequest);
   QVERIFY2(queryResult.value(QStringLiteral("ok")).toBool(),
            qPrintable(queryResult.value(QStringLiteral("error")).toString()));
@@ -189,12 +203,6 @@ void FileCatalogTest::operationalSearchApiIsAsyncFilteredAndVersioned() {
   QCOMPARE(queryResult.value(QStringLiteral("mode")).toString(),
            QStringLiteral("sql"));
   QCOMPARE(queryResult.value(QStringLiteral("count")).toInt(), 2);
-
-  const qulonglong canceled =
-      api.startSearch(QStringLiteral("alpha"), options);
-  QVERIFY(api.cancel(canceled));
-  QCOMPARE(api.result(canceled).value(QStringLiteral("state")).toString(),
-           QStringLiteral("canceled"));
 }
 
 void FileCatalogTest::hotSetWatcherCoalescesAndReconciles() {
@@ -241,6 +249,9 @@ void FileCatalogTest::hotSetWatcherCoalescesAndReconciles() {
 }
 
 void FileCatalogTest::sourceRelationIgnoresCommentsAndStrings() {
+  QTemporaryDir home;
+  QVERIFY(home.isValid());
+  qputenv("SYNCHRO_HOME", QFile::encodeName(home.path()));
   DirectoryModel model;
   FileCatalog catalog(&model);
   QCOMPARE(catalog.sourceRelation(QStringLiteral("select * from tree")),
@@ -258,7 +269,7 @@ void FileCatalogTest::sourceRelationIgnoresCommentsAndStrings() {
 }
 
 void FileCatalogTest::nativeShadowIsAtomicAndDeliberatelyLagged() {
-  if (QStandardPaths::findExecutable(QStringLiteral("duckdb")).isEmpty())
+  if (!hasDuckDb())
     QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
@@ -393,6 +404,23 @@ void FileCatalogTest::deterministicImageFactsAreQueryable() {
   QTRY_VERIFY_WITH_TIMEOUT(!catalog.analyzing(), 10000);
   QVERIFY(catalog.analysisStatus().contains(QStringLiteral("1 added")));
 
+  const QVariantMap enrichment = FileCatalog::enrichmentStatus();
+  QVERIFY(enrichment.value(QStringLiteral("available")).toBool());
+  QCOMPARE(enrichment.value(QStringLiteral("eligibleImages")).toLongLong(), 1);
+  QCOMPARE(
+      enrichment.value(QStringLiteral("visualFactsStoredFiles")).toLongLong(),
+      1);
+  QCOMPARE(enrichment.value(QStringLiteral("visualFactsPendingEstimate"))
+               .toLongLong(),
+           0);
+  QCOMPARE(enrichment.value(QStringLiteral("visualFactsPercent")).toDouble(),
+           100.0);
+  QVERIFY(enrichment.value(QStringLiteral("visualFactValues")).toLongLong() >
+          1);
+
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed; skipped image_facts SQL query");
+
   QSignalSpy spy(&catalog, &FileCatalog::queryFinished);
   catalog.query(
       QStringLiteral("select name,width,height,orientation,color_family,"
@@ -421,19 +449,6 @@ void FileCatalogTest::deterministicImageFactsAreQueryable() {
   QCOMPARE(coverage.value(QStringLiteral("analyzed")).toLongLong(), 1);
   QCOMPARE(coverage.value(QStringLiteral("total")).toLongLong(), 1);
   QVERIFY(coverage.value(QStringLiteral("complete")).toBool());
-  const QVariantMap enrichment = FileCatalog::enrichmentStatus();
-  QVERIFY(enrichment.value(QStringLiteral("available")).toBool());
-  QCOMPARE(enrichment.value(QStringLiteral("eligibleImages")).toLongLong(), 1);
-  QCOMPARE(
-      enrichment.value(QStringLiteral("visualFactsStoredFiles")).toLongLong(),
-      1);
-  QCOMPARE(enrichment.value(QStringLiteral("visualFactsPendingEstimate"))
-               .toLongLong(),
-           0);
-  QCOMPARE(enrichment.value(QStringLiteral("visualFactsPercent")).toDouble(),
-           100.0);
-  QVERIFY(enrichment.value(QStringLiteral("visualFactValues")).toLongLong() >
-          1);
 }
 
 void FileCatalogTest::repeatedImageFactsOnlyInvalidateActualChanges() {
@@ -578,6 +593,8 @@ void FileCatalogTest::catalogSceneBuildsEnrichedHierarchy() {
 }
 
 void FileCatalogTest::projectRelationClassifiesMarkers() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -614,6 +631,8 @@ void FileCatalogTest::projectRelationClassifiesMarkers() {
 }
 
 void FileCatalogTest::headlessQueryReportsScopeCoverage() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -648,6 +667,8 @@ void FileCatalogTest::headlessQueryReportsScopeCoverage() {
 }
 
 void FileCatalogTest::headlessQueryNeedsNoCatalogWriteAccess() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -710,6 +731,9 @@ void FileCatalogTest::mcpListsAndCallsCatalogTools() {
         QStringLiteral("show_in_synchro")})
     QVERIFY2(names.contains(name), qPrintable(name));
 
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed; skipped MCP tools/call");
+
   const QJsonObject called = AgentBridge::handleRequest(
       {{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
        {QStringLiteral("id"), 2},
@@ -737,6 +761,8 @@ void FileCatalogTest::mcpListsAndCallsCatalogTools() {
 }
 
 void FileCatalogTest::currentFolderIsQueryable() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -782,6 +808,8 @@ void FileCatalogTest::currentFolderIsQueryable() {
 }
 
 void FileCatalogTest::derivedSizeAndHiddenFieldsAreQueryable() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -879,6 +907,8 @@ void FileCatalogTest::derivedSizeAndHiddenFieldsAreQueryable() {
 }
 
 void FileCatalogTest::derivedNavigationFieldsAreQueryable() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -1025,6 +1055,8 @@ void FileCatalogTest::querySurfaceRejectsWrites() {
 }
 
 void FileCatalogTest::scanBuildsTreeRelation() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -1097,6 +1129,8 @@ void FileCatalogTest::cappedScanReportsIncomplete() {
 }
 
 void FileCatalogTest::incrementalScanPublishesQueryableBatches() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -1467,6 +1501,8 @@ void FileCatalogTest::launcherContentSearchFindsLiteralText() {
 }
 
 void FileCatalogTest::aggregateRowsExposeDrillQueries() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -1566,6 +1602,8 @@ void FileCatalogTest::aggregateRowsExposeDrillQueries() {
 }
 
 void FileCatalogTest::rescanPrunesMissingRows() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());
@@ -1596,6 +1634,8 @@ void FileCatalogTest::rescanPrunesMissingRows() {
 }
 
 void FileCatalogTest::incrementalRefreshReconcilesExternalMove() {
+  if (!hasDuckDb())
+    QSKIP("duckdb is not installed");
   QTemporaryDir home;
   QTemporaryDir root;
   QVERIFY(home.isValid());

@@ -75,8 +75,21 @@ void GitStatusTest::repoRootWalksToGit() {
 
 namespace {
 
+QProcessEnvironment offlineGitEnv(const QString &extraPath = {}) {
+  QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+  if (!extraPath.isEmpty())
+    env.insert(QStringLiteral("PATH"),
+               extraPath + QStringLiteral(":") + env.value(QStringLiteral("PATH")));
+  env.insert(QStringLiteral("GIT_CONFIG_GLOBAL"), QStringLiteral("/dev/null"));
+  env.insert(QStringLiteral("GIT_CONFIG_NOSYSTEM"), QStringLiteral("1"));
+  env.insert(QStringLiteral("GIT_ALLOW_PROTOCOL"), QStringLiteral("file"));
+  env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+  return env;
+}
+
 bool runGit(const QStringList &args) {
   QProcess process;
+  process.setProcessEnvironment(offlineGitEnv());
   process.start(QStringLiteral("git"), args);
   return process.waitForStarted(2000) && process.waitForFinished(10000) &&
          process.exitCode() == 0;
@@ -105,12 +118,14 @@ void GitStatusTest::gitcpPushesToExistingOrigin() {
 
   QProcess gitcp;
   gitcp.setWorkingDirectory(repo);
+  gitcp.setProcessEnvironment(offlineGitEnv());
   gitcp.start(QStringLiteral(SYNCHRO_GITCP_SOURCE), {QStringLiteral("hello")});
   QVERIFY(gitcp.waitForStarted(2000));
   QVERIFY(gitcp.waitForFinished(15000));
   QCOMPARE(gitcp.exitCode(), 0);
 
   QProcess log;
+  log.setProcessEnvironment(offlineGitEnv());
   log.start(QStringLiteral("git"),
             {QStringLiteral("--git-dir"), bare, QStringLiteral("log"),
              QStringLiteral("-1"), QStringLiteral("--format=%s")});
@@ -122,7 +137,9 @@ void GitStatusTest::gitcpPushesToExistingOrigin() {
 void GitStatusTest::gitcpAsksThenCreatesOrigin() {
   QTemporaryDir tmp;
   QVERIFY(tmp.isValid());
+  const QString bare = tmp.filePath(QStringLiteral("widget.git"));
   const QString repo = tmp.filePath(QStringLiteral("notes_app"));
+  QVERIFY(runGit({QStringLiteral("init"), QStringLiteral("--bare"), bare}));
   QVERIFY(QDir().mkpath(repo));
   QVERIFY(runGit({QStringLiteral("init"), repo}));
   QVERIFY(runGit({QStringLiteral("-C"), repo, QStringLiteral("config"),
@@ -148,17 +165,20 @@ void GitStatusTest::gitcpAsksThenCreatesOrigin() {
 
   QProcess gitcp;
   gitcp.setWorkingDirectory(repo);
-  QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-  env.insert(QStringLiteral("PATH"),
-             bin + QStringLiteral(":") + env.value(QStringLiteral("PATH")));
+  QProcessEnvironment env = offlineGitEnv(bin);
   env.insert(QStringLiteral("GH_LOG"), ghLog);
-  env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+  env.insert(QStringLiteral("GIT_CONFIG_COUNT"), QStringLiteral("1"));
+  env.insert(QStringLiteral("GIT_CONFIG_KEY_0"),
+             QStringLiteral("url.") + bare + QStringLiteral(".insteadOf"));
+  env.insert(QStringLiteral("GIT_CONFIG_VALUE_0"),
+             QStringLiteral("https://github.com/michaelmonetized/Widget.git"));
   gitcp.setProcessEnvironment(env);
   gitcp.start(QStringLiteral(SYNCHRO_GITCP_SOURCE), {QStringLiteral("ship")});
   QVERIFY(gitcp.waitForStarted(2000));
   gitcp.write("Widget\npublic\n");
   gitcp.closeWriteChannel();
   QVERIFY(gitcp.waitForFinished(15000));
+  QCOMPARE(gitcp.exitCode(), 0);
 
   const QString text = QString::fromUtf8(gitcp.readAllStandardError() +
                                          gitcp.readAllStandardOutput());
@@ -170,12 +190,22 @@ void GitStatusTest::gitcpAsksThenCreatesOrigin() {
   QCOMPARE(called.trimmed(),
            QStringLiteral("repo create michaelmonetized/Widget --public"));
   QProcess remote;
+  remote.setProcessEnvironment(offlineGitEnv());
   remote.start(QStringLiteral("git"),
                {QStringLiteral("-C"), repo, QStringLiteral("config"),
                 QStringLiteral("--get"), QStringLiteral("remote.origin.url")});
   QVERIFY(remote.waitForFinished(5000));
   QCOMPARE(QString::fromUtf8(remote.readAllStandardOutput()).trimmed(),
            QStringLiteral("https://github.com/michaelmonetized/Widget.git"));
+
+  QProcess bareLog;
+  bareLog.setProcessEnvironment(offlineGitEnv());
+  bareLog.start(QStringLiteral("git"),
+                {QStringLiteral("--git-dir"), bare, QStringLiteral("log"),
+                 QStringLiteral("-1"), QStringLiteral("--format=%s")});
+  QVERIFY(bareLog.waitForFinished(5000));
+  QCOMPARE(QString::fromUtf8(bareLog.readAllStandardOutput()).trimmed(),
+           QStringLiteral("ship"));
 }
 
 QTEST_GUILESS_MAIN(GitStatusTest)

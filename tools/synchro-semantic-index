@@ -40,7 +40,7 @@ TEXT_MODEL_BYTES = 254_102_519
 TOKENIZER_URL = (
     "https://huggingface.co/Qdrant/clip-ViT-B-32-text/resolve/main/tokenizer.json"
 )
-TOKENIZER_SHA256 = "b68d571997a1f81bf521fb73806740ddb91e4ed6666cb6e996c066bb289cf55b"
+TEXT_VOCAB_SHA256 = "b68d571997a1f81bf521fb73806740ddb91e4ed6666cb6e996c066bb289cf55b"
 TOKENIZER_BYTES = 2_224_147
 IMAGE_EXTENSIONS = (
     "avif",
@@ -739,7 +739,7 @@ def search_images(args) -> dict:
     ensure_artifact(
         args.tokenizer,
         TOKENIZER_URL,
-        TOKENIZER_SHA256,
+        TEXT_VOCAB_SHA256,
         TOKENIZER_BYTES,
         "CLIP tokenizer",
         not args.no_download,

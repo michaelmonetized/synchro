@@ -33,6 +33,7 @@
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
+#include <QStandardPaths>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSignalSpy>
@@ -1422,6 +1423,11 @@ void PeekOverlayTest::panelLookUsesOptInQuickAppsAndAsyncReads() {
   // Aggregate rows are query-backed folders too. The Look surface runs the
   // generated drill SQL asynchronously, and a newer cursor wins even if an
   // older query finishes later.
+  if (QStandardPaths::findExecutable(QStringLiteral("duckdb")).isEmpty()) {
+    host.setInlinePreviewActive(false);
+    QVERIFY(host.inlinePreviewMode().isEmpty());
+    QSKIP("duckdb is not installed; skipped aggregate drill SQL assertions");
+  }
   ScopedEnvironment restoreHome(QByteArrayLiteral("SYNCHRO_HOME"));
   QTemporaryDir catalogHome;
   QVERIFY(catalogHome.isValid());
@@ -2910,6 +2916,14 @@ void PeekOverlayTest::peekEnterCommitsFileAndFolder() {
   QQmlApplicationEngine engine;
   HostApi hostApi(&model, &proxy, &nav, &registry, &loader, &xdg, &mimeMap,
                   &engine);
+  QStringList launched;
+  auto captureLaunch = [&](const QString &program, const QStringList &args,
+                           const QProcessEnvironment &) {
+    launched = QStringList{program} + args;
+    return true;
+  };
+  xdg.exec().setLaunchHook(captureLaunch);
+  hostApi.exec().setLaunchHook(captureLaunch);
   keys.setPeekHost(&hostApi);
 
   QVERIFY(
@@ -2918,6 +2932,8 @@ void PeekOverlayTest::peekEnterCommitsFileAndFolder() {
   QCOMPARE(keys.mode(), QStringLiteral("peek-open"));
   QVERIFY(keys.handleListKey(Qt::Key_Return, Qt::NoModifier, QString()));
   QVERIFY(!hostApi.isOpen());
+  QVERIFY2(launched.contains(tmp.filePath(QStringLiteral("shot.png"))),
+           qPrintable(launched.join(QLatin1Char(' '))));
 
   proxy.setCurrentIndex(findProxy(proxy, QStringLiteral("docs")));
   QVERIFY(

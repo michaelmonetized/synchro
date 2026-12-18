@@ -22,8 +22,11 @@ QString gCachedThemePath;
 bool gThemeCacheInitialized = false;
 
 QString colorsPath() {
-  return QDir::homePath() +
-         QStringLiteral("/.local/state/omarchy/current/theme/colors.toml");
+  const QString stateHome = qEnvironmentVariable("XDG_STATE_HOME").trimmed();
+  const QString base = (!stateHome.isEmpty() && QDir::isAbsolutePath(stateHome))
+                           ? stateHome
+                           : QDir::homePath() + QStringLiteral("/.local/state");
+  return base + QStringLiteral("/omarchy/current/theme/colors.toml");
 }
 
 QColor withAlpha(const QColor &c, qreal a) {
@@ -32,12 +35,19 @@ QColor withAlpha(const QColor &c, qreal a) {
   return o;
 }
 
+QColor blendOver(const QColor &bg, const QColor &fg, qreal a) {
+  const qreal t = qBound(0.0, a, 1.0);
+  return QColor(qRound(bg.red() * (1.0 - t) + fg.red() * t),
+                qRound(bg.green() * (1.0 - t) + fg.green() * t),
+                qRound(bg.blue() * (1.0 - t) + fg.blue() * t));
+}
+
 ThumbTheme fallback() {
   ThumbTheme t;
   t.foreground = kFg;
   t.subtleForeground = kMuted;
   t.background = kBg;
-  t.surfaceRaised = withAlpha(kFg, 0.09);
+  t.surfaceRaised = blendOver(kBg, kFg, 0.09);
   t.muted = kMuted;
   t.accent = kAccent;
   t.border = withAlpha(kFg, 0.4);
@@ -51,6 +61,8 @@ ThumbTheme parseColors(const QString &raw) {
   bool gotBg = false;
   bool gotAccent = false;
   bool gotMuted = false;
+  bool gotSubtleFg = false;
+  bool gotSurfaceRaised = false;
   QString color0, color4, color7, color8;
   static const QRegularExpression re(
       QStringLiteral("^\\s*([A-Za-z0-9_-]+)\\s*=\\s*[\"']?(#[0-9A-Fa-f]{6})"));
@@ -71,8 +83,10 @@ ThumbTheme parseColors(const QString &raw) {
       gotBg = true;
     } else if (key == QLatin1String("dark_foreground")) {
       t.subtleForeground = val;
+      gotSubtleFg = true;
     } else if (key == QLatin1String("lighter_background")) {
       t.surfaceRaised = val;
+      gotSurfaceRaised = true;
     } else if (key == QLatin1String("accent")) {
       t.accent = val;
       gotAccent = true;
@@ -97,10 +111,10 @@ ThumbTheme parseColors(const QString &raw) {
     t.accent = QColor(color4);
   if (!gotMuted)
     t.muted = color8.isEmpty() ? t.foreground : QColor(color8);
-  if (!t.subtleForeground.isValid())
+  if (!gotSubtleFg)
     t.subtleForeground = t.muted;
-  if (!t.surfaceRaised.isValid())
-    t.surfaceRaised = withAlpha(t.foreground, 0.09);
+  if (!gotSurfaceRaised)
+    t.surfaceRaised = blendOver(t.background, t.foreground, 0.09);
   t.border = withAlpha(t.foreground, 0.4);
   return t;
 }

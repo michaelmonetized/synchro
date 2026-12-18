@@ -100,6 +100,7 @@ private slots:
   void visibleRequestsReuseLargerTierAsOneBatch();
   void newerVisibleRequestSkipsQueuedViewportWork();
   void invalidateDropsOldPackedEntry();
+  void fallbackAndMissingLighterBgUseOpaqueSurface();
 
 private:
   QTemporaryDir m_cache;
@@ -936,6 +937,52 @@ void ThumbnailServiceTest::invalidateDropsOldPackedEntry() {
   svc.request(src, mtime, 128);
   QVERIFY(QTest::qWaitFor([&] { return spy.count() >= 1; }, 2000));
   QVERIFY(ThumbCache::instance().contains(identity, mtime, 128));
+}
+
+void ThumbnailServiceTest::fallbackAndMissingLighterBgUseOpaqueSurface() {
+  struct RestoreStateHome {
+    bool hadValue = qEnvironmentVariableIsSet("XDG_STATE_HOME");
+    QByteArray prev = qgetenv("XDG_STATE_HOME");
+    ~RestoreStateHome() {
+      if (hadValue)
+        qputenv("XDG_STATE_HOME", prev);
+      else
+        qunsetenv("XDG_STATE_HOME");
+      ThumbTheme::invalidateCache();
+    }
+  } restore;
+
+  QTemporaryDir stateDir;
+  QVERIFY(stateDir.isValid());
+  qputenv("XDG_STATE_HOME", QFile::encodeName(stateDir.path()));
+  ThumbTheme::invalidateCache();
+
+  const ThumbTheme fb = ThumbTheme::current();
+  QCOMPARE(fb.surfaceRaised.alpha(), 255);
+  QVERIFY(fb.surfaceRaised != fb.background);
+  QVERIFY(fb.surfaceRaised.lightness() < 64);
+
+  const QString themeDir =
+      stateDir.filePath(QStringLiteral("omarchy/current/theme"));
+  QVERIFY(QDir().mkpath(themeDir));
+  QFile colors(QDir(themeDir).filePath(QStringLiteral("colors.toml")));
+  QVERIFY(colors.open(QIODevice::WriteOnly));
+  colors.write("background = \"#204060\"\n"
+               "foreground = \"#f0e0d0\"\n"
+               "muted = \"#778899\"\n");
+  colors.close();
+  ThumbTheme::invalidateCache();
+
+  const ThumbTheme parsed = ThumbTheme::current();
+  QCOMPARE(parsed.background, QColor(QStringLiteral("#204060")));
+  QCOMPARE(parsed.foreground, QColor(QStringLiteral("#f0e0d0")));
+  QCOMPARE(parsed.subtleForeground, QColor(QStringLiteral("#778899")));
+  QCOMPARE(parsed.surfaceRaised.alpha(), 255);
+  QVERIFY(parsed.surfaceRaised != fb.surfaceRaised);
+  QCOMPARE(parsed.surfaceRaised,
+           QColor(qRound(0x20 * 0.91 + 0xf0 * 0.09),
+                  qRound(0x40 * 0.91 + 0xe0 * 0.09),
+                  qRound(0x60 * 0.91 + 0xd0 * 0.09)));
 }
 
 int main(int argc, char **argv) {

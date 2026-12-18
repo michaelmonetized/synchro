@@ -29,45 +29,11 @@ Synchro copies that **ritual**, not the process:
 If you already write Omarchy plugins or Qt Quick apps, you already know how to
 extend Synchro.
 
-## Install on Omarchy
-
-The `synchro-git` AUR recipe is ready, but the initial AUR listing is pending
-account registration availability. Until it is listed, build the same package
-directly from the public repository:
-
-```bash
-git clone https://github.com/ryrobes/synchro.git
-cd synchro/packaging/aur
-makepkg -si
-synchro-omarchy-setup
-synchro
-```
-
-Once the listing is live, installation will simply be `yay -S synchro-git`.
-
-`synchro-omarchy-setup` is an idempotent per-user finish step: it reloads and
-enables `synchro-indexd.service`, starts the singleton catalog owner, and
-installs the Synchro skill for Omarchy's configured system agent. Add `--menu`
-to also install the optional Super+Space search provider. Package hooks cannot
-safely operate on the invoking user's session bus, so the AUR install message
-points to this explicit command instead of attempting user-service setup as
-root.
-
-The package installs the application, built-in handlers, agent skill source,
-desktop entry, icon, Omarchy launchers, the opt-in Super+Space provider assets,
-the catalog-maintenance user service, and the opt-in FileChooser portal
-descriptor. It does not change your Hyprland bindings, folder MIME default,
-Omarchy menu, or portal preference. Those remain explicit user choices
-described below.
-
-Synchro currently uses Qt's private RHI API for its accelerated spatial views.
-That is acceptable for the deliberately narrow Omarchy 4.0.x target, but it
-means the package must be rebuilt after a Qt upgrade. A future package in the
-Omarchy repository can move in lockstep with the distro's Qt packages.
-
 ## Build from source
 
 ```bash
+git clone https://github.com/michaelmonetized/synchro.git
+cd synchro
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/synchro
@@ -77,22 +43,37 @@ cmake --build build
 `--new-window` is accepted and is the default (new process).
 `--select /path/to/file` opens the containing folder with that file selected.
 
-Optional develop install (binary + launchers on `~/.local/bin`, portal/D-Bus
-files under `~/.local/share`):
+Optional local user install (binary + launchers on `~/.local/bin`, portal/D-Bus
+files, built-in handlers, desktop entry, icon, agent skill source, and user
+service under `~/.local/share`):
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build
 cmake --install build
 synchro-omarchy-setup
 ```
 
-Run the complete test suite with:
+`synchro-omarchy-setup` is an idempotent per-user finish step: it reloads and
+enables `synchro-indexd.service`, starts the singleton catalog owner, and
+installs the Synchro skill for Omarchy's configured system agent. Add `--menu`
+to also install the optional Super+Space search provider. Neither CMake nor
+`synchro-omarchy-setup` changes your Hyprland bindings, folder MIME default,
+Omarchy menu, or portal preference; those remain explicit user choices below.
+
+Synchro currently uses Qt's private RHI API for its accelerated spatial views.
+That is acceptable for the deliberately narrow Omarchy 4.0.x target, but it
+means the binary must be rebuilt after a Qt upgrade.
+
+Run the complete test suite and headless local CI checks with:
 
 ```bash
-cmake -S . -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build-test
-ctest --test-dir build-test --output-on-failure
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+
+# Full headless local CI (syntax, bounded build, Qt6 qmllint, isolated ctest, CLI smoke, gitleaks)
+bash scripts/ci-local.sh
 ```
 
 `packaging/omarchy/` is a **user overlay**. CMake never writes `/usr/share/omarchy/`.
