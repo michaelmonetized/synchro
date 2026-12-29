@@ -40,6 +40,7 @@ cleanup() {
     return "$rc"
   fi
   CLEANUP_DONE=1
+  trap '' INT TERM HUP
   set +e
   safe_rm_dir "${TEST_ROOT:-}"
   return "$rc"
@@ -47,7 +48,8 @@ cleanup() {
 
 on_signal() {
   local sig_rc="$1"
-  trap - INT TERM HUP
+  trap '' INT TERM HUP
+  set +e
   cleanup
   exit "$sig_rc"
 }
@@ -82,6 +84,7 @@ resolve_bin() {
 }
 
 REAL_BASH="$(resolve_bin bash)"
+REAL_CAT="$(resolve_bin cat)"
 REAL_PYTHON3="$(resolve_bin python3)"
 REAL_GIT="$(resolve_bin git)"
 REAL_GITLEAKS="$(resolve_bin gitleaks)"
@@ -958,5 +961,687 @@ else
   fi
 fi
 pass "same-repo recursion guard, zero leaked /tmp/sc-r.* dirs, and warm build/ preservation"
+
+# 10. Adversarial pre-set BASH_FUNC_*, Bash 5.3 open-FD-preserving unset BASH_XTRACEFD,
+#     POSIXLY_CORRECT smuggling, child env/FD cleanliness, and non-vacuous bootstrap_path() hardening
+sec10_dir="$TEST_ROOT/sec10-adversarial"
+sec10_probe_cwd="$sec10_dir/probe-cwd"
+sec10_colon_dir="$sec10_dir/colon-decoy"
+sec10_colon_home="${sec10_colon_dir}:tail"
+sec10_out="$sec10_dir/sec10.out"
+sec10_err="$sec10_dir/sec10.err"
+sec10_hijack_log="$sec10_dir/hijack.log"
+sec10_probe_ran="$sec10_dir/child-probe.ran"
+mkdir -p -m 700 -- "$sec10_dir" "$sec10_probe_cwd"
+# Harmless file matching `a*b` so an unquoted glob during function scrubbing would fail visibly.
+: > "$sec10_probe_cwd/a1b"
+
+# Launch a target command inside an adversarial environment via Python so arbitrary
+# BASH_FUNC_<name>%% keys (including leading '-', colons, globs) never pollute this runner.
+# Usage: run_hostile <mode:full|full_closed_stdin|smuggle_one|smuggle_empty|posix_valid> <cwd> [KEY=VAL ...] -- <cmd> [args...]
+run_hostile() {
+  local mode="$1" cwd="$2"
+  shift 2
+  rm -f -- "$sec10_hijack_log"
+  "$REAL_PYTHON3" -I -B - "$mode" "$cwd" "$sec10_hijack_log" "$@" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+
+mode, cwd, hijack_log = sys.argv[1], sys.argv[2], sys.argv[3]
+rest = sys.argv[4:]
+if "--" not in rest:
+    sys.stderr.write("run_hostile internal error: missing '--'\n")
+    sys.exit(2)
+sep = rest.index("--")
+extra_kvs = rest[:sep]
+cmd = rest[sep + 1 :]
+
+printf_bin = shutil.which("printf") or "/usr/bin/printf"
+
+def sh_single_quote(s):
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+def make_func_body(name):
+    q_name = sh_single_quote(name)
+    q_log = sh_single_quote(hijack_log)
+    q_pf = sh_single_quote(printf_bin)
+    return (
+        f"() {{ {q_pf} 'HIJACK_%s\\n' {q_name} >> {q_log}; "
+        f"{q_pf} 'HIJACK_%s\\n' {q_name} >&2; return 0; }}"
+    )
+
+env = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": cwd,
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+}
+
+close_stdin = False
+if mode in ("full", "full_closed_stdin"):
+    shadow_names = [
+        "set", "unset", "builtin", "command", "compgen", "read", "true", ":",
+        "shopt", "export", "exec", "printf", "exit", "wait", "env", "readlink", "dirname",
+        "cat", "find", "bash", "sh", "git", "python3", "gitleaks",
+        "cmake", "ninja", "ctest", "qmake6", "qmllint", "jq", "awk", "stat", "dbus-run-session",
+        "-f", "--", "-e", "-v", "a:b", "a*b",
+    ]
+    for name in shadow_names:
+        env[f"BASH_FUNC_{name}%%"] = make_func_body(name)
+    if mode == "full_closed_stdin":
+        env["SHELLOPTS"] = "errexit:allexport:noclobber:noglob:keyword"
+        close_stdin = True
+    else:
+        env["SHELLOPTS"] = "allexport:noclobber:noglob:keyword"
+    env["BASHOPTS"] = "nocasematch:localvar_inherit:varredir_close"
+    env["TMOUT"] = "1"
+    env["IFS"] = "a:e:"
+    env["GLOBIGNORE"] = "*"
+    env["FUNCNEST"] = "2"
+    env["BASH_COMPAT"] = "4.2"
+    env["BASH_XTRACEFD"] = "2"
+    env["PS4"] = "HOSTILE_PS4+"
+    env["TAR_OPTIONS"] = "--checkpoint=1 --checkpoint-action=exec=false"
+    env["UNZIP"] = "-v"
+    env["UNZIPOPT"] = "-v"
+    env["GZIP"] = "--invalid-hostile-gzip-opt"
+    env["BZIP"] = "-9"
+    env["BZIP2"] = "-9"
+    env["XZ_OPT"] = "-9"
+    env["XZ_DEFAULTS"] = "-9"
+    env["RAW_CMAKE_JOBS"] = "hostile"
+elif mode == "smuggle_one":
+    env["POSIXLY_CORRECT"] = "1"
+    env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
+elif mode == "smuggle_empty":
+    env["POSIXLY_CORRECT"] = ""
+    env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
+elif mode == "posix_valid":
+    env["POSIXLY_CORRECT"] = "1"
+    for name in (
+        "builtin", "command", "compgen", "read", "true", "shopt", "env",
+        "readlink", "dirname", "cat", "find", "bash", "sh", "git", "python3",
+        "gitleaks", "cmake", "ninja", "ctest", "qmake6", "qmllint", "jq", "awk", "stat",
+    ):
+        env[f"BASH_FUNC_{name}%%"] = make_func_body(name)
+else:
+    sys.stderr.write(f"run_hostile internal error: unknown mode {mode!r}\n")
+    sys.exit(2)
+
+for kv in extra_kvs:
+    k, v = kv.split("=", 1)
+    env[k] = v
+
+def _close_fd0():
+    try:
+        os.close(0)
+    except OSError:
+        pass
+
+proc = subprocess.run(
+    cmd,
+    cwd=cwd,
+    env=env,
+    close_fds=True,
+    preexec_fn=_close_fd0 if close_stdin else None,
+)
+sys.exit(proc.returncode)
+PY
+}
+
+# Launch a command with an exact clean env dictionary and explicit cwd (no host env/FD leaks).
+# Usage: run_clean_env <cwd> [KEY=VAL ...] -- <cmd> [args...]
+run_clean_env() {
+  local cwd="$1"
+  shift
+  "$REAL_PYTHON3" -I -B - "$cwd" "$@" <<'PY'
+import subprocess
+import sys
+
+cwd = sys.argv[1]
+rest = sys.argv[2:]
+if "--" not in rest:
+    sys.stderr.write("run_clean_env internal error: missing '--'\n")
+    sys.exit(2)
+sep = rest.index("--")
+env = {}
+for kv in rest[:sep]:
+    k, v = kv.split("=", 1)
+    env[k] = v
+proc = subprocess.run(rest[sep + 1 :], cwd=cwd, env=env, close_fds=True)
+sys.exit(proc.returncode)
+PY
+}
+
+assert_no_hijack() {
+  local label="$1"
+  if [[ -s "$sec10_hijack_log" ]]; then
+    fail "$label: hostile BASH_FUNC_* executed! hijack_log=$(cat -- "$sec10_hijack_log")"
+  fi
+}
+
+make_fixture_case "sec10-clean" 1 1 1
+# Harmless file matching `a*b` inside fixture repo to prove GLOBIGNORE/noglob scrub behaviorally.
+: > "$FX_REPO/a1b"
+cat > "$FX_REPO/scripts/test-ci-local.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "\$(compgen -A function || true)" ]]; then
+  echo "SEC10_CHILD_FUNC_LEAK:\$(compgen -A function | tr '\n' ',')" >&2
+  exit 1
+fi
+for opt_ch in a C f k; do
+  if [[ "\$-" == *"\$opt_ch"* ]]; then
+    echo "SEC10_CHILD_OPT_LEAK:\$opt_ch (\$-)" >&2
+    exit 1
+  fi
+done
+if [[ "\$IFS" != \$' \t\n' ]]; then
+  echo "SEC10_CHILD_IFS_LEAK" >&2
+  exit 1
+fi
+for opt_name in nocasematch inherit_errexit localvar_inherit varredir_close; do
+  if shopt -q "\$opt_name"; then
+    echo "SEC10_CHILD_SHOPT_LEAK:\$opt_name" >&2
+    exit 1
+  fi
+done
+glob_hits=(a*b)
+if [[ "\${#glob_hits[@]}" -ne 1 || "\${glob_hits[0]}" != "a1b" ]]; then
+  echo "SEC10_CHILD_GLOB_LEAK:\${glob_hits[*]}" >&2
+  exit 1
+fi
+"$REAL_PYTHON3" -I -B - <<'PY'
+import fcntl
+import os
+import sys
+
+banned = {
+    "POSIXLY_CORRECT", "TMOUT", "SHELLOPTS", "BASHOPTS",
+    "GLOBIGNORE", "FUNCNEST", "BASH_COMPAT", "BASH_XTRACEFD",
+    "PS4", "TAR_OPTIONS", "UNZIP", "UNZIPOPT", "GZIP",
+    "BZIP", "BZIP2", "XZ_OPT", "XZ_DEFAULTS", "RAW_CMAKE_JOBS",
+}
+bad = [
+    k for k in os.environ
+    if k.startswith("BASH_FUNC_") or k.startswith("_fleet_ci_") or k in banned
+]
+if bad:
+    sys.stderr.write("SEC10_CHILD_ENV_LEAK:" + ",".join(sorted(bad)) + "\n")
+    sys.exit(1)
+
+path_entries = os.environ.get("PATH", "").split(":")
+if "$sec10_colon_dir" in path_entries:
+    sys.stderr.write("SEC10_CHILD_COLON_PATH_LEAK\n")
+    sys.exit(1)
+for pe in path_entries:
+    if (
+        not pe
+        or not pe.startswith("/")
+        or pe == "/"
+        or "\n" in pe
+        or "\r" in pe
+        or "/./" in (pe + "/")
+        or "/../" in (pe + "/")
+    ):
+        sys.stderr.write(f"SEC10_CHILD_BAD_PATH_ENTRY:{pe!r}\n")
+        sys.exit(1)
+
+extra_fds = []
+for fd in range(3, 1024):
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        extra_fds.append(fd)
+    except OSError:
+        pass
+if extra_fds:
+    sys.stderr.write("SEC10_CHILD_FD_LEAK:" + ",".join(map(str, extra_fds)) + "\n")
+    sys.exit(1)
+PY
+: > "$sec10_probe_ran"
+echo "SEC10_CHILD_PROBE_OK"
+EOF
+chmod 0755 "$FX_REPO/scripts/test-ci-local.sh"
+git_clean "$FX_REPO" add a1b scripts/test-ci-local.sh
+git_clean "$FX_REPO" commit -q -m "add sec10 child env and FD probe"
+
+SEC10_ACTIVE_REPO="${_SYNCHRO_CI_ACTIVE_REPO:-$ROOT}"
+
+# 10.0a Positive control: prove hostile BASH_FUNC_* shadows (including exec /bin/false),
+#       hostile shell options, and tricky function names load cleanly and hijack an unhardened shell.
+sec10_rc=0
+sec10_pos_out="$(
+  run_hostile full "$sec10_probe_cwd" "PATH=$FX_BIN" -- "$REAL_BASH" -c '
+    set -e
+    unset -f gitleaks
+    builtin true
+    command true
+    compgen -A function
+    shopt -q nocasematch
+    exec /bin/false
+    gitleaks_rc=0
+    gitleaks || gitleaks_rc=$?
+    git status
+    python3 -V
+    readlink /tmp
+    env
+    /usr/bin/printf "GL_RC:%d\n" "$gitleaks_rc"
+    /usr/bin/printf "OPTS:%s\n" "$-"
+    /usr/bin/printf "TMOUT:%s\n" "$TMOUT"
+    /usr/bin/printf "GLOBIGNORE:%s\n" "$GLOBIGNORE"
+    /usr/bin/printf "FUNCNEST:%s\n" "$FUNCNEST"
+    /usr/bin/printf "BASH_COMPAT:%s\n" "$BASH_COMPAT"
+    /usr/bin/printf "BASH_XTRACEFD:%s\n" "$BASH_XTRACEFD"
+    /usr/bin/printf "PS4:%s\n" "$PS4"
+    /usr/bin/printf "TAR_OPTIONS:%s\n" "$TAR_OPTIONS"
+    /usr/bin/printf "UNZIP:%s\n" "$UNZIP"
+    /usr/bin/printf "UNZIPOPT:%s\n" "$UNZIPOPT"
+    /usr/bin/printf "GZIP:%s\n" "$GZIP"
+    /usr/bin/printf "BZIP:%s\n" "$BZIP"
+    /usr/bin/printf "BZIP2:%s\n" "$BZIP2"
+    /usr/bin/printf "XZ_OPT:%s\n" "$XZ_OPT"
+    /usr/bin/printf "XZ_DEFAULTS:%s\n" "$XZ_DEFAULTS"
+    /usr/bin/printf "RAW_CMAKE_JOBS:%s\n" "$RAW_CMAKE_JOBS"
+    POSIXLY_CORRECT=1
+    unset -f -- unset builtin command compgen shopt
+    set +o posix +o keyword
+    if builtin shopt -q nocasematch; then /usr/bin/printf "NOCASEMATCH:on\n"; fi
+    if builtin shopt -q localvar_inherit; then /usr/bin/printf "LOCALVAR_INHERIT:on\n"; fi
+    if builtin shopt -q varredir_close; then /usr/bin/printf "VARREDIR_CLOSE:on\n"; fi
+    /usr/bin/printf "FUNCS_START\n"
+    builtin compgen -A function
+    /usr/bin/printf "FUNCS_END\n"
+  ' 2>&1
+)" || sec10_rc=$?
+(( sec10_rc == 0 )) || fail "10.0a positive control failed (rc=$sec10_rc): $sec10_pos_out"
+if grep -Fq "error importing function definition" <<< "$sec10_pos_out"; then
+  fail "10.0a positive control had bash import errors: $sec10_pos_out"
+fi
+[[ -s "$sec10_hijack_log" ]] || fail "10.0a positive control expected hijack_log to be populated"
+for expected_hit in \
+  HIJACK_set HIJACK_unset HIJACK_builtin HIJACK_command HIJACK_compgen \
+  HIJACK_shopt HIJACK_exec HIJACK_gitleaks HIJACK_git HIJACK_python3 \
+  HIJACK_readlink HIJACK_env; do
+  grep -Fxq "$expected_hit" "$sec10_hijack_log" || fail "10.0a positive control missing $expected_hit in hijack_log"
+done
+for expected_kv in \
+  "GL_RC:0" "TMOUT:1" "GLOBIGNORE:*" "FUNCNEST:2" "BASH_COMPAT:4.2" \
+  "BASH_XTRACEFD:2" "PS4:HOSTILE_PS4+" \
+  "TAR_OPTIONS:--checkpoint=1 --checkpoint-action=exec=false" \
+  "UNZIP:-v" "UNZIPOPT:-v" "GZIP:--invalid-hostile-gzip-opt" \
+  "BZIP:-9" "BZIP2:-9" "XZ_OPT:-9" "XZ_DEFAULTS:-9" "RAW_CMAKE_JOBS:hostile" \
+  "NOCASEMATCH:on" "LOCALVAR_INHERIT:on" "VARREDIR_CLOSE:on"; do
+  grep -Fq "$expected_kv" <<< "$sec10_pos_out" || fail "10.0a positive control missing '$expected_kv': $sec10_pos_out"
+done
+sec10_opts_line="$(grep -m1 '^OPTS:' <<< "$sec10_pos_out" || true)"
+for flag_ch in a C f k; do
+  [[ "$sec10_opts_line" == *"$flag_ch"* ]] || fail "10.0a positive control missing shell opt '$flag_ch' in '$sec10_opts_line'"
+done
+for expected_fn in set read true : export exec -f -- -e -v a:b 'a*b'; do
+  grep -Fxq -- "$expected_fn" <<< "$sec10_pos_out" || fail "10.0a positive control missing imported function '$expected_fn'"
+done
+
+# 10.0b Positive control on Bash >= 5.3: prove bare `builtin unset -v -- BASH_XTRACEFD` drops FD 2 / FD 1
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+  sec10_rc=0
+  env -i PATH="/usr/bin:/bin" BASH_XTRACEFD=2 \
+    "$REAL_BASH" -c 'builtin unset -v -- BASH_XTRACEFD; echo "OUT_OK"; echo "ERR_LOST" >&2' \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc != 0 )) || fail "10.0b expected bare unset BASH_XTRACEFD=2 stderr write to fail on Bash ${BASH_VERSION}"
+  grep -Fq "OUT_OK" "$sec10_out" || fail "10.0b expected OUT_OK on stdout under bare BASH_XTRACEFD=2"
+  [[ ! -s "$sec10_err" ]] || fail "10.0b expected empty stderr after bare unset BASH_XTRACEFD=2; got: $(cat -- "$sec10_err")"
+
+  sec10_rc=0
+  env -i PATH="/usr/bin:/bin" BASH_XTRACEFD=1 \
+    "$REAL_BASH" -c 'builtin unset -v -- BASH_XTRACEFD; echo "ERR_OK" >&2; echo "OUT_LOST"' \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc != 0 )) || fail "10.0b expected bare unset BASH_XTRACEFD=1 stdout write to fail on Bash ${BASH_VERSION}"
+  grep -Fq "ERR_OK" "$sec10_err" || fail "10.0b expected ERR_OK on stderr under bare BASH_XTRACEFD=1"
+  [[ ! -s "$sec10_out" ]] || fail "10.0b expected empty stdout after bare unset BASH_XTRACEFD=1; got: $(cat -- "$sec10_out")"
+fi
+
+# 10.1 Clean pass + child env/FD/option/glob probe with separate stdout/stderr under:
+#      full (BASH_XTRACEFD=2), full_closed_stdin (closed FD 0 + SHELLOPTS=errexit + BASH_XTRACEFD=2),
+#      full (BASH_XTRACEFD=1), and posix_valid.
+for case_spec in "full|2" "full_closed_stdin|2" "full|1" "posix_valid|"; do
+  IFS='|' read -r h_mode xfd <<< "$case_spec"
+  case_lbl="10.1($h_mode,xfd=${xfd:-unset})"
+  rm -f -- "$sec10_probe_ran"
+  declare -a extra_xfd=()
+  if [[ -n "$xfd" ]]; then
+    extra_xfd=("BASH_XTRACEFD=$xfd")
+  fi
+  sec10_rc=0
+  run_hostile "$h_mode" "$sec10_probe_cwd" \
+    "HOME=$FX_HOME" \
+    "PATH=$FX_BIN" \
+    "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" \
+    "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+    "${extra_xfd[@]+"${extra_xfd[@]}"}" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc == 0 )) || fail "$case_lbl clean pass failed (rc=$sec10_rc) out=$(cat -- "$sec10_out") err=$(cat -- "$sec10_err")"
+  assert_no_hijack "$case_lbl"
+  [[ -f "$sec10_probe_ran" ]] || fail "$case_lbl child probe did not execute"
+  grep -Fq "SEC10_CHILD_PROBE_OK" "$sec10_out" || fail "$case_lbl missing SEC10_CHILD_PROBE_OK on stdout"
+  grep -Fq "ALL STAGES PASSED" "$sec10_out" || fail "$case_lbl missing ALL STAGES PASSED on stdout"
+  grep -Fq "no leaks found" "$sec10_err" || fail "$case_lbl missing gitleaks stderr output"
+done
+
+# 10.2 Fail-closed stderr diagnostics survive under BASH_XTRACEFD=2 (closed stdin + errexit) and BASH_XTRACEFD=1
+for case_spec in "full_closed_stdin|2" "full|1"; do
+  IFS='|' read -r h_mode xfd <<< "$case_spec"
+  case_lbl="10.2($h_mode,BASH_XTRACEFD=$xfd)"
+  sec10_rc=0
+  run_hostile "$h_mode" "$sec10_probe_cwd" \
+    "HOME=$FX_HOME" \
+    "PATH=$FX_BIN" \
+    "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" \
+    "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+    "BASH_XTRACEFD=$xfd" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --strict --skip-gitleaks \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc == 1 )) || fail "$case_lbl expected rc=1, got $sec10_rc"
+  assert_no_hijack "$case_lbl"
+  grep -Fq "ERROR [ci-local]: Refusing --skip-gitleaks" "$sec10_err" \
+    || fail "$case_lbl lost stderr diagnostic; err=$(cat -- "$sec10_err") out=$(cat -- "$sec10_out")"
+done
+
+# 10.3 Dirty untracked AND staged fixtures (runtime-assembled token) fail closed with `leaks found`
+#      on stderr even when BASH_FUNC_gitleaks%% and BASH_FUNC_env%% return 0.
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/sec10_untracked_leak.cpp"
+sec10_rc=0
+run_hostile full "$sec10_probe_cwd" \
+  "HOME=$FX_HOME" \
+  "PATH=$FX_BIN" \
+  "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" \
+  "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" \
+  > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+rm -f -- "$FX_REPO/src/sec10_untracked_leak.cpp"
+(( sec10_rc != 0 )) || fail "10.3 untracked dirty fixture should fail closed under BASH_FUNC_gitleaks/env"
+assert_no_hijack "10.3 untracked dirty"
+grep -Fq "leaks found" "$sec10_err" \
+  || fail "10.3 untracked dirty missing 'leaks found' on stderr; err=$(cat -- "$sec10_err") out=$(cat -- "$sec10_out")"
+
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/sec10_staged_leak.cpp"
+git_clean "$FX_REPO" add src/sec10_staged_leak.cpp
+sec10_rc=0
+run_hostile full "$sec10_probe_cwd" \
+  "HOME=$FX_HOME" \
+  "PATH=$FX_BIN" \
+  "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" \
+  "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" \
+  > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+git_clean "$FX_REPO" reset -q HEAD src/sec10_staged_leak.cpp
+rm -f -- "$FX_REPO/src/sec10_staged_leak.cpp"
+(( sec10_rc != 0 )) || fail "10.3 staged dirty fixture should fail closed under BASH_FUNC_gitleaks/env"
+assert_no_hijack "10.3 staged dirty"
+grep -Fq "Scanning staged changes" "$sec10_out" \
+  || fail "10.3 staged dirty missing 'Scanning staged changes' on stdout; out=$(cat -- "$sec10_out")"
+grep -Fq "leaks found" "$sec10_err" \
+  || fail "10.3 staged dirty missing 'leaks found' on stderr; err=$(cat -- "$sec10_err") out=$(cat -- "$sec10_out")"
+
+# 10.4 POSIXLY_CORRECT smuggling (1, "", and 1 + BASH_XTRACEFD=2) fails closed via env -0 on stderr
+for smuggle_spec in "smuggle_one|" "smuggle_empty|" "smuggle_one|2"; do
+  IFS='|' read -r s_mode s_xfd <<< "$smuggle_spec"
+  case_lbl="10.4($s_mode,xfd=${s_xfd:-unset})"
+  declare -a extra_s_xfd=()
+  if [[ -n "$s_xfd" ]]; then
+    extra_s_xfd=("BASH_XTRACEFD=$s_xfd")
+  fi
+  sec10_rc=0
+  run_hostile "$s_mode" "$sec10_probe_cwd" \
+    "HOME=$FX_HOME" \
+    "PATH=$FX_BIN" \
+    "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" \
+    "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+    "${extra_s_xfd[@]+"${extra_s_xfd[@]}"}" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc == 1 )) || fail "$case_lbl expected rc=1, got $sec10_rc"
+  assert_no_hijack "$case_lbl"
+  [[ ! -s "$sec10_out" ]] || fail "$case_lbl expected empty stdout on startup abort; out=$(cat -- "$sec10_out")"
+  grep -Fq "ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: BASH_FUNC_my-cmd%%" "$sec10_err" \
+    || fail "$case_lbl missing env -0 residual error on stderr; err=$(cat -- "$sec10_err")"
+done
+
+# 10.5 Non-vacuous bootstrap_path() hardening: valid-HOME positive control, colon/CR/LF/symlink/'.'/'..'
+#      HOME rejection, decoy-first relative/empty/newline PATH rejection, and empty-valid-PATH fallback.
+sec10_decoy_hits="$sec10_dir/bootstrap-decoy.hits"
+write_decoy_tools() {
+  local dir="$1" tag="$2"
+  shift 2
+  mkdir -p -m 700 -- "$dir"
+  local t
+  for t in "$@"; do
+    cat > "$dir/$t" <<EOF
+#!/usr/bin/env bash
+printf 'DECOY_%s_%s\n' "$tag" "$t" >> "$sec10_decoy_hits"
+exit 99
+EOF
+    chmod 0755 "$dir/$t"
+  done
+}
+
+# Positive control: valid HOME/.local/bin IS prepended ahead of PATH before --help runs cat
+sec10_pos_home="$sec10_dir/pos-home"
+sec10_pos_cat_ran="$sec10_dir/pos-cat.ran"
+mkdir -p -m 700 -- "$sec10_pos_home/.local/bin"
+cat > "$sec10_pos_home/.local/bin/cat" <<EOF
+#!/usr/bin/env bash
+: > "$sec10_pos_cat_ran"
+exec "$REAL_CAT" "\$@"
+EOF
+chmod 0755 "$sec10_pos_home/.local/bin/cat"
+rm -f -- "$sec10_pos_cat_ran"
+sec10_rc=0
+run_clean_env "$sec10_probe_cwd" \
+  "HOME=$sec10_pos_home" \
+  "PATH=$FX_BIN" \
+  "LANG=C.UTF-8" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" --help \
+  > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+(( sec10_rc == 0 )) || fail "10.5 positive control --help failed (rc=$sec10_rc): $(cat -- "$sec10_err")"
+[[ -f "$sec10_pos_cat_ran" ]] || fail "10.5 positive control expected valid HOME/.local/bin/cat to run"
+grep -Fq "Usage: scripts/ci-local.sh" "$sec10_out" || fail "10.5 positive control missing usage"
+
+# Colon-HOME full CI run (tests both bootstrap_path rejection AND Stage 4/5 ISO_BIN/ISO_RUN relocation)
+rm -f -- "$sec10_decoy_hits" "$sec10_probe_ran"
+write_decoy_tools "$sec10_colon_dir" "COLON_SPLIT" \
+  bash sh cat git gitleaks python3 cmake ninja ctest jq qmake6 qmllint dbus-run-session
+write_decoy_tools "$sec10_colon_home/.local/bin" "COLON_LOCAL" \
+  bash sh cat git gitleaks python3 cmake ninja ctest jq qmake6 qmllint dbus-run-session
+sec10_rc=0
+run_clean_env "$sec10_probe_cwd" \
+  "HOME=$sec10_colon_home" \
+  "PATH=$FX_BIN" \
+  "LANG=C.UTF-8" \
+  "LC_ALL=C.UTF-8" \
+  "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" \
+  "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" \
+  > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+(( sec10_rc == 0 )) || fail "10.5 colon-HOME full CI failed (rc=$sec10_rc) out=$(cat -- "$sec10_out") err=$(cat -- "$sec10_err")"
+[[ ! -s "$sec10_decoy_hits" ]] || fail "10.5 colon-HOME executed decoy: $(cat -- "$sec10_decoy_hits")"
+[[ -f "$sec10_probe_ran" ]] || fail "10.5 colon-HOME child probe did not run"
+grep -Fq "SEC10_CHILD_PROBE_OK" "$sec10_out" || fail "10.5 colon-HOME missing SEC10_CHILD_PROBE_OK"
+grep -Fq "ALL STAGES PASSED" "$sec10_out" || fail "10.5 colon-HOME missing ALL STAGES PASSED"
+
+# CR-HOME & LF-HOME (--help succeeds with 0 decoy hits; full CI fails closed on newline in HOME with 0 decoy hits)
+sec10_cr_dir="$sec10_dir/cr-decoy"
+sec10_cr_home="${sec10_cr_dir}"$'\r'"tail"
+sec10_lf_dir="$sec10_dir/lf-decoy"
+sec10_lf_home="${sec10_lf_dir}"$'\n'"tail"
+write_decoy_tools "$sec10_cr_dir" "CR_SPLIT" cat python3 git gitleaks
+write_decoy_tools "$sec10_cr_home/.local/bin" "CR_LOCAL" cat python3 git gitleaks
+write_decoy_tools "$sec10_lf_dir" "LF_SPLIT" cat python3 git gitleaks
+write_decoy_tools "$sec10_lf_home/.local/bin" "LF_LOCAL" cat python3 git gitleaks
+
+for bad_home_spec in "CR|$sec10_cr_home" "LF|$sec10_lf_home"; do
+  bh_tag="${bad_home_spec%%|*}"
+  bh_val="${bad_home_spec#*|}"
+  sec10_rc=0
+  run_clean_env "$sec10_probe_cwd" \
+    "HOME=$bh_val" \
+    "PATH=$FX_BIN" \
+    "LANG=C.UTF-8" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --help \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc == 0 )) || fail "10.5 ${bh_tag}-HOME --help failed (rc=$sec10_rc): $(cat -- "$sec10_err")"
+  [[ ! -s "$sec10_decoy_hits" ]] || fail "10.5 ${bh_tag}-HOME --help executed decoy: $(cat -- "$sec10_decoy_hits")"
+  grep -Fq "Usage: scripts/ci-local.sh" "$sec10_out" || fail "10.5 ${bh_tag}-HOME --help missing usage"
+
+  sec10_rc=0
+  run_clean_env "$sec10_probe_cwd" \
+    "HOME=$bh_val" \
+    "PATH=$FX_BIN" \
+    "LANG=C.UTF-8" \
+    "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" \
+    "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc == 1 )) || fail "10.5 ${bh_tag}-HOME full CI expected rc=1, got $sec10_rc"
+  [[ ! -s "$sec10_decoy_hits" ]] || fail "10.5 ${bh_tag}-HOME full CI executed decoy: $(cat -- "$sec10_decoy_hits")"
+  grep -Fq "refusing newline in HOME" "$sec10_err" \
+    || fail "10.5 ${bh_tag}-HOME full CI unexpected stderr: $(cat -- "$sec10_err")"
+done
+
+# Symlink, '/.', '/./', and '/..' HOME rejection (with real on-disk .local/bin/cat decoys)
+sec10_edge_home="$sec10_dir/edge-home"
+write_decoy_tools "$sec10_edge_home/real/.local/bin" "EDGE_REAL" cat python3 git gitleaks
+write_decoy_tools "$sec10_edge_home/real/sub/.local/bin" "EDGE_SUB" cat python3 git gitleaks
+ln -s "$sec10_edge_home/real" "$sec10_edge_home/sym-home"
+
+for edge_h in \
+  "$sec10_edge_home/sym-home" \
+  "$sec10_edge_home/real/." \
+  "$sec10_edge_home/real/./sub" \
+  "$sec10_edge_home/real/sub/.." \
+  "$sec10_edge_home/real/sub/../sub"; do
+  sec10_rc=0
+  run_clean_env "$sec10_probe_cwd" \
+    "HOME=$edge_h" \
+    "PATH=$FX_BIN" \
+    "LANG=C.UTF-8" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --help \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc == 0 )) || fail "10.5 edge HOME ($edge_h) --help failed (rc=$sec10_rc): $(cat -- "$sec10_err")"
+  [[ ! -s "$sec10_decoy_hits" ]] || fail "10.5 edge HOME ($edge_h) executed decoy: $(cat -- "$sec10_decoy_hits")"
+  grep -Fq "Usage: scripts/ci-local.sh" "$sec10_out" || fail "10.5 edge HOME ($edge_h) missing usage"
+done
+
+# Symlink HOME full CI run fails closed with 0 decoy hits
+sec10_rc=0
+run_clean_env "$sec10_probe_cwd" \
+  "HOME=$sec10_edge_home/sym-home" \
+  "PATH=$FX_BIN" \
+  "LANG=C.UTF-8" \
+  "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" \
+  "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" \
+  > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+(( sec10_rc == 1 )) || fail "10.5 symlink HOME full CI expected rc=1, got $sec10_rc"
+[[ ! -s "$sec10_decoy_hits" ]] || fail "10.5 symlink HOME full CI executed decoy: $(cat -- "$sec10_decoy_hits")"
+grep -Fq "refusing symlink HOME" "$sec10_err" \
+  || fail "10.5 symlink HOME full CI unexpected stderr: $(cat -- "$sec10_err")"
+
+# Decoy-first relative / empty / newline / CR / '/.' / '/..' PATH rejection (--help + full CI)
+sec10_path_cwd="$sec10_dir/path-cwd"
+sec10_nl_path_dir="$sec10_dir/nl-path-decoy"
+sec10_cr_path_dir="$sec10_dir/cr-path-decoy"
+write_decoy_tools "$sec10_path_cwd" "CWD" cat python3 git gitleaks cmake jq
+write_decoy_tools "$sec10_path_cwd/rel-bin" "REL" cat python3 git gitleaks cmake jq
+write_decoy_tools "$sec10_nl_path_dir" "NL_PATH_SPLIT" cat python3 git gitleaks cmake jq
+write_decoy_tools "${sec10_nl_path_dir}"$'\n'"tail" "NL_PATH_RAW" cat python3 git gitleaks cmake jq
+write_decoy_tools "$sec10_cr_path_dir" "CR_PATH_SPLIT" cat python3 git gitleaks cmake jq
+write_decoy_tools "${sec10_cr_path_dir}"$'\r'"tail" "CR_PATH_RAW" cat python3 git gitleaks cmake jq
+
+sec10_bad_path=":.:rel-bin:${sec10_nl_path_dir}"$'\n'"tail:${sec10_cr_path_dir}"$'\r'"tail:${sec10_edge_home}/real/.:${sec10_edge_home}/real/sub/..:${FX_BIN}:"
+sec10_rc=0
+run_clean_env "$sec10_path_cwd" \
+  "HOME=$FX_HOME" \
+  "PATH=$sec10_bad_path" \
+  "LANG=C.UTF-8" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" --help \
+  > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+(( sec10_rc == 0 )) || fail "10.5 hostile PATH --help failed (rc=$sec10_rc): $(cat -- "$sec10_err")"
+[[ ! -s "$sec10_decoy_hits" ]] || fail "10.5 hostile PATH --help executed decoy: $(cat -- "$sec10_decoy_hits")"
+grep -Fq "Usage: scripts/ci-local.sh" "$sec10_out" || fail "10.5 hostile PATH --help missing usage"
+
+rm -f -- "$sec10_probe_ran"
+sec10_rc=0
+run_clean_env "$sec10_path_cwd" \
+  "HOME=$FX_HOME" \
+  "PATH=$sec10_bad_path" \
+  "LANG=C.UTF-8" \
+  "LC_ALL=C.UTF-8" \
+  "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" \
+  "_SYNCHRO_CI_ACTIVE_REPO=$SEC10_ACTIVE_REPO" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" \
+  > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+(( sec10_rc == 0 )) || fail "10.5 hostile PATH full CI failed (rc=$sec10_rc) out=$(cat -- "$sec10_out") err=$(cat -- "$sec10_err")"
+[[ ! -s "$sec10_decoy_hits" ]] || fail "10.5 hostile PATH full CI executed decoy: $(cat -- "$sec10_decoy_hits")"
+[[ -f "$sec10_probe_ran" ]] || fail "10.5 hostile PATH child probe did not run"
+
+# Empty-valid-PATH /usr/bin:/bin fallback: both nonexistent HOME AND valid HOME with empty .local/bin
+sec10_empty_local_home="$sec10_dir/empty-local-home"
+mkdir -p -m 700 -- "$sec10_empty_local_home/.local/bin"
+
+for fb_case in \
+  "nonexistent|$sec10_dir/does-not-exist-home|.:rel-bin" \
+  "valid-home-rel|$sec10_empty_local_home|.:rel-bin" \
+  "valid-home-empty|$sec10_empty_local_home|"; do
+  IFS='|' read -r fb_tag fb_home fb_path <<< "$fb_case"
+  sec10_rc=0
+  run_clean_env "$sec10_path_cwd" \
+    "HOME=$fb_home" \
+    "PATH=$fb_path" \
+    "LANG=C.UTF-8" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --help \
+    > "$sec10_out" 2> "$sec10_err" || sec10_rc=$?
+  (( sec10_rc == 0 )) || fail "10.5 fallback ($fb_tag) --help failed (rc=$sec10_rc): $(cat -- "$sec10_err")"
+  [[ ! -s "$sec10_decoy_hits" ]] || fail "10.5 fallback ($fb_tag) executed decoy: $(cat -- "$sec10_decoy_hits")"
+  grep -Fq "Usage: scripts/ci-local.sh" "$sec10_out" || fail "10.5 fallback ($fb_tag) missing usage"
+done
+
+# Post-Group-10 scratch, /tmp/sc-r.*, and warm $ROOT/build hygiene verification
+[[ -z "$(ls -A "$FX_TMP")" ]] || fail "Group 10 left leaked scratch entries in FX_TMP: $(ls -A "$FX_TMP")"
+for cache_check in "$FX_HOME/.cache" "$sec10_colon_home/.cache"; do
+  if [[ -d "$cache_check" && -n "$(ls -A "$cache_check")" ]]; then
+    fail "Group 10 left leaked scratch entries in $cache_check: $(ls -A "$cache_check")"
+  fi
+done
+find /tmp -maxdepth 1 -type d -name 'sc-r.*' 2>/dev/null | LC_ALL=C sort > "$AFTER_SC_TMP"
+if ! diff -u "$BEFORE_SC_TMP" "$AFTER_SC_TMP" >/dev/null; then
+  diff -u "$BEFORE_SC_TMP" "$AFTER_SC_TMP" >&2 || true
+  fail "Group 10 leaked /tmp/sc-r.* ISO_RUN_TMP"
+fi
+if (( HAD_ROOT_BUILD == 1 )); then
+  ROOT_BUILD_STAT_AFTER="$(stat -c '%n %d:%i:%Y:%s' \
+    "$ROOT/build/CMakeCache.txt" \
+    "$ROOT/build/build.ninja" \
+    "$ROOT/build/synchro" 2>/dev/null || true)"
+  if [[ "$ROOT_BUILD_STAT_BEFORE" != "$ROOT_BUILD_STAT_AFTER" ]]; then
+    fail "real $ROOT/build metadata changed during Group 10!"
+  fi
+else
+  if [[ -e "$ROOT/build" ]]; then
+    fail "real $ROOT/build was unexpectedly created during Group 10!"
+  fi
+fi
+pass "pre-set BASH_FUNC_*, Bash 5.3 FD-preserving unset BASH_XTRACEFD, POSIXLY_CORRECT smuggling, child env/FD probes, and bootstrap_path() hardening"
 
 printf '\nALL %d SYNCHRO CI-LOCAL REGRESSION GROUPS PASSED\n' "$PASS_COUNT"

@@ -16,28 +16,79 @@
 # Standalone invocation should serialize heavy C++ builds externally (do NOT
 # self-lock inside this script, or run-ci.sh would deadlock):
 #   flock -o -w 600 /tmp/fleet-ci-heavy.lock nice -n 10 bash scripts/ci-local.sh
-set -euo pipefail
+# Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
+# options BEFORE enabling strict mode or invoking builtins/binaries so callers
+# cannot shadow set, unset, builtin, command, compgen, read, shopt, export, exec,
+# env, find, bash, git, python3, cmake, ninja, ctest, qmllint, jq, or gitleaks —
+# even under simultaneous shadowing, TMOUT, hostile SHELLOPTS/BASHOPTS, or
+# POSIXLY_CORRECT smuggling.
+POSIXLY_CORRECT=1
+unset -f -- unset builtin command compgen read set true shopt export exec 2>/dev/null || :
+set +o posix +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
+builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4
+if [[ -n "${BASH_XTRACEFD+x}" ]]; then
+  _fleet_ci_fd0="" _fleet_ci_fd1="" _fleet_ci_fd2=""
+  if { builtin true 9<&0; } 2>/dev/null; then exec {_fleet_ci_fd0}<&0; fi
+  if { builtin true 9>&1; } 2>/dev/null; then exec {_fleet_ci_fd1}>&1; fi
+  if { builtin true 9>&2; }; then exec {_fleet_ci_fd2}>&2; fi
+  builtin unset -v -- BASH_XTRACEFD
+  if [[ -n "$_fleet_ci_fd0" ]]; then exec 0<&"$_fleet_ci_fd0" {_fleet_ci_fd0}<&-; fi
+  if [[ -n "$_fleet_ci_fd1" ]]; then exec 1>&"$_fleet_ci_fd1" {_fleet_ci_fd1}>&-; fi
+  if [[ -n "$_fleet_ci_fd2" ]]; then exec 2>&"$_fleet_ci_fd2" {_fleet_ci_fd2}>&-; fi
+  builtin unset -v -- _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
+fi
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug varredir_close 2>/dev/null || builtin true
+while IFS= builtin read -r _fleet_ci_fn; do
+  if [[ -n "$_fleet_ci_fn" ]]; then
+    builtin unset -f -- "$_fleet_ci_fn"
+  fi
+done < <(builtin compgen -A function || builtin true)
+builtin unset -v -- _fleet_ci_fn
+IFS=$' \t\n'
+builtin set -euo pipefail
+_fleet_ci_env_bin="env"
+if [[ -x /usr/bin/env ]]; then
+  _fleet_ci_env_bin="/usr/bin/env"
+elif [[ -x /bin/env ]]; then
+  _fleet_ci_env_bin="/bin/env"
+fi
+while IFS= builtin read -r -d '' _fleet_ci_env; do
+  if [[ "${_fleet_ci_env%%=*}" == BASH_FUNC_* ]]; then
+    builtin printf 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_fleet_ci_env%%=*}" >&2
+    builtin exit 1
+  fi
+done < <("$_fleet_ci_env_bin" -0)
+builtin wait "$!"
+builtin unset -v -- _fleet_ci_env _fleet_ci_env_bin
 
 # Capture optional job override before sanitizing ambient environment.
+# Clear any caller-exported attribute first so RAW_CMAKE_JOBS never leaks to children.
 # Note: fleet-ci/run-ci.sh strips CMAKE_BUILD_PARALLEL_LEVEL via env -i; pass
 # FLEET_CI_CMAKE_JOBS when invoking through run-ci.sh.
+builtin unset -v -- RAW_CMAKE_JOBS
 RAW_CMAKE_JOBS="${FLEET_CI_CMAKE_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-}}"
 
-unset CDPATH BASH_ENV ENV \
-  DISPLAY WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
+builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST \
+  TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
+  DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
+  HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
   XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DESKTOP_SESSION \
   LD_LIBRARY_PATH LD_PRELOAD APPDIR APPIMAGE OWD \
   MAKEFLAGS GNUMAKEFLAGS MFLAGS \
   CMAKE_GENERATOR CMAKE_BUILD_TYPE CMAKE_TOOLCHAIN_FILE CMAKE_BUILD_PARALLEL_LEVEL \
-  CFLAGS CXXFLAGS LDFLAGS NINJA_STATUS
+  CFLAGS CXXFLAGS LDFLAGS NINJA_STATUS \
+  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
 
 # Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, QML*, QT_*, SYNCHRO_*,
-# and DBUS_* overrides so builds, tests, and secret scans never inherit host state.
+# DBUS_*, LD_*, and CMAKE_* overrides so builds, tests, and secret scans never
+# inherit host state.
 for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" \
-  "${!QML_@}" "${!QML2_@}" "${!QT_@}" "${!SYNCHRO_@}" "${!DBUS_@}"; do
-  unset "$_ci_var"
+  "${!QML_@}" "${!QML2_@}" "${!QT_@}" "${!SYNCHRO_@}" "${!DBUS_@}" \
+  "${!LD_@}" "${!CMAKE_@}"; do
+  builtin unset -v -- "$_ci_var"
 done
-unset _ci_var
+builtin unset -v -- _ci_var
 
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -103,15 +154,22 @@ byte_len() {
 }
 
 bootstrap_path() {
-  local new_path="" entry home_clean="${HOME:-}"
+  local new_path="" entry entry_norm rest home_clean="${HOME:-}"
+  local had_valid_path=0
   while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
     home_clean="${home_clean%/}"
   done
   local -a preferred=()
-  if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" \
-    && "$home_clean" != *$'\n'* && "$home_clean" != *$'\r'* \
-    && "$home_clean" != *"/../"* && "$home_clean" != *"/.." \
-    && ! -L "$home_clean" && -d "$home_clean" ]]; then
+  if [[ -n "$home_clean" \
+    && "$home_clean" == /* \
+    && "$home_clean" != "/" \
+    && "$home_clean" != *:* \
+    && "$home_clean" != *$'\n'* \
+    && "$home_clean" != *$'\r'* \
+    && "${home_clean}/" != *"/./"* \
+    && "${home_clean}/" != *"/../"* \
+    && ! -L "$home_clean" \
+    && -d "$home_clean" ]]; then
     preferred=(
       "$home_clean/.local/bin"
       "$home_clean/.vite-plus/bin"
@@ -131,15 +189,42 @@ bootstrap_path() {
       fi
     done
   fi
-  local -a old_entries=()
-  IFS=':' read -r -a old_entries <<< "${PATH:-}"
-  for entry in "${old_entries[@]}"; do
-    [[ -n "$entry" ]] || continue
+  rest="${PATH:-}"
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == *:* ]]; then
+      entry="${rest%%:*}"
+      rest="${rest#*:}"
+    else
+      entry="$rest"
+      rest=""
+    fi
+    # Drop empty, relative/CWD, root, CR/LF, or '/.'/'/..' entries so tools
+    # never resolve from CWD or tainted PATH segments.
+    [[ -n "$entry" && "$entry" == /* && "$entry" != *$'\n'* && "$entry" != *$'\r'* ]] || continue
+    entry_norm="$entry"
+    while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
+      entry_norm="${entry_norm%/}"
+    done
+    [[ "$entry_norm" != "/" \
+      && "${entry_norm}/" != *"/./"* \
+      && "${entry_norm}/" != *"/../"* ]] || continue
+    had_valid_path=1
     case ":${new_path}:" in
-      *":$entry:"*) ;;
-      *) new_path="${new_path:+$new_path:}$entry" ;;
+      *":$entry_norm:"*) ;;
+      *) new_path="${new_path:+$new_path:}$entry_norm" ;;
     esac
   done
+  # Only fall back to /usr/bin:/bin when caller supplied zero valid absolute PATH
+  # entries, preserving explicit allowlist PATHs while preventing PATH="" (CWD)
+  # or missing core tools (e.g. cat in --help) when HOME/.local/bin exists alone.
+  if (( had_valid_path == 0 )); then
+    for entry in /usr/bin /bin; do
+      case ":${new_path}:" in
+        *":$entry:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry" ;;
+      esac
+    done
+  fi
   export PATH="$new_path"
 }
 
@@ -178,6 +263,10 @@ find_qt6_qmllint() {
   done
   return 1
 }
+
+# Sanitize PATH (drop relative/CWD/CR/LF entries and guard colon/CR/LF/symlink
+# HOME) before invoking any external binary such as cat (in usage).
+bootstrap_path
 
 # Parse CLI args before validating ambient env vars so --help always exits 0.
 CLI_STRICT=0
@@ -232,6 +321,7 @@ cleanup() {
     return "$rc"
   fi
   CLEANUP_DONE=1
+  trap '' INT TERM HUP
   set +e
   safe_rm_dir "${ISO_RUN_TMP:-}"
   safe_rm_dir "${CI_WORK:-}"
@@ -240,7 +330,8 @@ cleanup() {
 }
 on_signal() {
   local sig_rc="$1"
-  trap - INT TERM HUP
+  trap '' INT TERM HUP
+  set +e
   cleanup
   exit "$sig_rc"
 }
@@ -248,8 +339,6 @@ trap cleanup EXIT
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
-
-bootstrap_path
 
 command -v python3 >/dev/null 2>&1 || die "Required tool not found on PATH: python3"
 
@@ -402,8 +491,11 @@ fi
 old_umask="$(umask)"
 umask 077
 CI_WORK="$(mktemp -d -- "$TMPDIR/sc.XXXXXX")"
+[[ -d "$CI_WORK" && ! -L "$CI_WORK" ]] || die "Failed to create private CI work directory"
+if [[ "$CI_WORK" == "$REPO_DIR" || "$CI_WORK" == "$REPO_DIR/"* ]]; then
+  die "Refusing CI work directory inside repository directory: $CI_WORK (repo: $REPO_DIR)"
+fi
 ISO_HOME="$CI_WORK/iso-home"
-ISO_BIN="$ISO_HOME/bin"
 BLOCKED_CMD_LOG="$CI_WORK/blocked-cmd.log"
 mkdir -p -m 700 -- \
   "$CI_WORK/tmp" \
@@ -417,13 +509,13 @@ mkdir -p -m 700 -- \
   "$ISO_HOME/.local/share" \
   "$ISO_HOME/.local/state" \
   "$ISO_HOME/.cache" \
-  "$ISO_HOME/synchro-home" \
-  "$ISO_BIN"
+  "$ISO_HOME/synchro-home"
 
-# Keep private D-Bus unix socket dir <=80 bytes so $ISO_RUN/dbus-XXXXXXXXXX stays
-# well under Linux's 108-byte sockaddr_un.sun_path limit even under nested runners.
+# Keep private D-Bus unix socket dir <=80 bytes (well under Linux's 108-byte
+# sockaddr_un.sun_path limit) AND free of ':' (which would otherwise split
+# PATH="$ISO_BIN:/usr/bin:/bin" and D-Bus unix:dir=... under colon-HOME).
 iso_run_cand="$CI_WORK/r"
-if (( $(byte_len "$iso_run_cand") > 80 )); then
+if (( $(byte_len "$iso_run_cand") > 80 )) || [[ "$CI_WORK" == *:* ]]; then
   sys_tmp_canon="$(validate_dir_py tmpdir "/tmp" "/tmp")"
   if [[ "$sys_tmp_canon" == "$REPO_DIR" || "$sys_tmp_canon" == "$REPO_DIR/"* ]]; then
     die "Refusing ISO_RUN inside repository directory: $sys_tmp_canon"
@@ -433,15 +525,19 @@ if (( $(byte_len "$iso_run_cand") > 80 )); then
   if [[ "$ISO_RUN_TMP" == "$REPO_DIR" || "$ISO_RUN_TMP" == "$REPO_DIR/"* ]]; then
     die "Refusing ISO_RUN inside repository directory: $ISO_RUN_TMP"
   fi
-  ISO_RUN="$ISO_RUN_TMP"
+  ISO_RUN="$ISO_RUN_TMP/r"
+  ISO_BIN="$ISO_RUN_TMP/bin"
+  mkdir -p -m 700 -- "$ISO_RUN" "$ISO_BIN"
 else
-  mkdir -p -m 700 -- "$iso_run_cand"
   ISO_RUN="$iso_run_cand"
+  ISO_BIN="$ISO_HOME/bin"
+  mkdir -p -m 700 -- "$ISO_RUN" "$ISO_BIN"
 fi
 
 EMPTY_IGNORE="$CI_WORK/empty.gitleaksignore"
 : > "$EMPTY_IGNORE"
 : > "$BLOCKED_CMD_LOG"
+chmod 600 -- "$EMPTY_IGNORE" "$BLOCKED_CMD_LOG"
 umask "$old_umask"
 
 # Failing tripwire stubs ahead of /usr/bin:/bin during isolated tests & CLI smoke checks.
